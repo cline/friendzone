@@ -44,7 +44,9 @@ impl Broker {
         command
             .args([
                 "broker",
-                "--secret-store=file",
+                "--secret-store=volume",
+                // Temporary directories are not LUKS volumes on any CI host.
+                "--unsafe-allow-unencrypted-volume",
                 "--proxy-addr",
                 &addresses[0],
                 "--ui-addr",

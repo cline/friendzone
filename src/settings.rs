@@ -65,13 +65,21 @@ pub fn generate_fake(name: &str) -> String {
 impl Settings {
     #[cfg(test)]
     pub fn load(data_dir: &Path) -> Result<Self> {
-        Self::load_with_mode(data_dir, crate::secret_store::Mode::Os)
+        Self::load_with_mode(
+            data_dir,
+            crate::secret_store::Mode::Os,
+            crate::secret_store::Plaintext::Refuse,
+        )
     }
 
-    pub fn load_with_mode(data_dir: &Path, mode: crate::secret_store::Mode) -> Result<Self> {
+    pub fn load_with_mode(
+        data_dir: &Path,
+        mode: crate::secret_store::Mode,
+        plaintext: crate::secret_store::Plaintext,
+    ) -> Result<Self> {
         fs::create_dir_all(data_dir)?;
         let entries = read_json(&data_dir.join("escrow.json"))?.unwrap_or_default();
-        let (persistence, values) = crate::secret_store::open(data_dir, mode)?;
+        let (persistence, values) = crate::secret_store::open(data_dir, mode, plaintext)?;
         Ok(Self(Arc::new(Inner {
             data_dir: data_dir.to_owned(),
             entries: RwLock::new(entries),
@@ -608,7 +616,12 @@ mod tests {
     #[test]
     fn failed_secret_write_keeps_last_good_memory_value() {
         let dir = std::env::temp_dir().join(format!("fz-secret-failure-{}", Uuid::new_v4()));
-        let settings = Settings::load_with_mode(&dir, crate::secret_store::Mode::File).unwrap();
+        let settings = Settings::load_with_mode(
+            &dir,
+            crate::secret_store::Mode::Volume,
+            crate::secret_store::Plaintext::Warn,
+        )
+        .unwrap();
         settings.set_secret("test", "last-good").unwrap();
         let path = dir.join("secrets.json");
         fs::remove_file(&path).unwrap();

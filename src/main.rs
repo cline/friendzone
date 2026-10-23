@@ -24,6 +24,7 @@ mod state;
 mod storage;
 mod telemetry;
 mod uploads;
+mod volume;
 mod web;
 
 use std::{net::SocketAddr, path::PathBuf};
@@ -56,9 +57,14 @@ enum Command {
         bootstrap_addr: SocketAddr,
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// OS credential store by default; file is explicit plaintext storage for headless hosts.
+        /// OS credential store by default; volume keeps secrets.json on the data
+        /// directory's dm-crypt (LUKS) volume for headless hosts.
         #[arg(long, value_enum, default_value_t = secret_store::Mode::Os)]
         secret_store: secret_store::Mode,
+        /// With --secret-store=volume, start on an unencrypted data directory and
+        /// only warn. Secrets are then plaintext on disk and in backups.
+        #[arg(long)]
+        unsafe_allow_unencrypted_volume: bool,
         /// Allow all GitHub operations without review. Only use for trusted test guests.
         #[arg(long)]
         allow_all_github: bool,
@@ -108,14 +114,25 @@ async fn main() -> Result<()> {
             bootstrap_addr,
             data_dir,
             secret_store,
+            unsafe_allow_unencrypted_volume,
             allow_all_github,
         } => {
+            if unsafe_allow_unencrypted_volume && secret_store != secret_store::Mode::Volume {
+                anyhow::bail!(
+                    "--unsafe-allow-unencrypted-volume applies only to --secret-store=volume"
+                );
+            }
             run_broker(
                 proxy_addr,
                 ui_addr,
                 bootstrap_addr,
                 data_dir.unwrap_or_else(default_data_dir),
                 secret_store,
+                if unsafe_allow_unencrypted_volume {
+                    secret_store::Plaintext::Warn
+                } else {
+                    secret_store::Plaintext::Refuse
+                },
                 if allow_all_github {
                     policy::GithubPolicy::AllowAll
                 } else {
@@ -140,6 +157,7 @@ async fn run_broker(
     bootstrap_addr: SocketAddr,
     data_dir: PathBuf,
     secret_store: secret_store::Mode,
+    plaintext: secret_store::Plaintext,
     github_policy: policy::GithubPolicy,
 ) -> Result<()> {
     validate_listeners(proxy_addr, ui_addr, bootstrap_addr)?;
@@ -153,7 +171,7 @@ async fn run_broker(
     // Print this before loading any store so every startup failure is
     // actionable even when the UI never starts.
     println!("Friendzone data:      {}", data_dir.display());
-    let settings = settings::Settings::load_with_mode(&data_dir, secret_store)?;
+    let settings = settings::Settings::load_with_mode(&data_dir, secret_store, plaintext)?;
     let files = AuthorityFiles::load_or_create(&data_dir)?;
     let issuer = files.issuer()?;
     let state = AppState::load(&data_dir)?.with_github_policy(github_policy);

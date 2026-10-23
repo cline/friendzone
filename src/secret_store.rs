@@ -14,10 +14,20 @@ use uuid::Uuid;
 
 pub(crate) type Values = HashMap<String, String>;
 
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Mode {
+    /// The current OS account's credential store.
     Os,
-    File,
+    /// `secrets.json` in the data directory, which must rest on a dm-crypt
+    /// (LUKS) volume unless the operator explicitly accepts plaintext.
+    Volume,
+}
+
+/// Whether `Mode::Volume` may proceed on an unencrypted data directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Plaintext {
+    Refuse,
+    Warn,
 }
 
 pub(crate) trait Persistence: Send + Sync {
@@ -64,23 +74,27 @@ impl Persistence for FileStore {
     }
 }
 
-pub(crate) fn open(data_dir: &Path, mode: Mode) -> Result<(Box<dyn Persistence>, Values)> {
+pub(crate) fn open(
+    data_dir: &Path,
+    mode: Mode,
+    plaintext: Plaintext,
+) -> Result<(Box<dyn Persistence>, Values)> {
+    // Decide before locking or reading anything the store owns. The empty
+    // data directory may already exist; no secret file does yet.
+    if mode == Mode::Volume {
+        require_encrypted_volume(data_dir, plaintext)?;
+    }
     #[cfg(not(test))]
     let lock = lock_directory(data_dir)?;
     let legacy = data_dir.join("secrets.json");
     let marker = data_dir.join("os-secret-store.json");
-    if matches!(mode, Mode::File) && marker.exists() {
+    if mode == Mode::Volume && marker.exists() {
         bail!(
-            "this data directory uses OS credentials; file mode cannot reopen it. Use a separate data directory for explicit plaintext storage"
+            "this data directory uses OS credentials; volume mode cannot reopen it. Use a separate data directory for volume storage"
         );
     }
     let store: Box<dyn Persistence> = match mode {
-        Mode::File => {
-            tracing::warn!(
-                "plaintext secret storage explicitly enabled; protect the data directory and backups"
-            );
-            Box::new(FileStore(legacy.clone()))
-        }
+        Mode::Volume => Box::new(FileStore(legacy.clone())),
         Mode::Os => Box::new(Vault::new(platform_entries(data_dir)?)),
     };
     #[cfg(not(test))]
@@ -91,10 +105,29 @@ pub(crate) fn open(data_dir: &Path, mode: Mode) -> Result<(Box<dyn Persistence>,
     #[cfg(test)]
     let mut store = store;
     let values = match mode {
-        Mode::File => store.load()?.unwrap_or_default(),
+        Mode::Volume => store.load()?.unwrap_or_default(),
         Mode::Os => migrate(store.as_mut(), &legacy, &marker)?,
     };
     Ok((store, values))
+}
+
+fn require_encrypted_volume(data_dir: &Path, plaintext: Plaintext) -> Result<()> {
+    let reason = match crate::volume::encryption(data_dir) {
+        Ok(crate::volume::Encryption::Encrypted) => return Ok(()),
+        Ok(crate::volume::Encryption::Plaintext) => "the data directory is not on a dm-crypt volume".to_owned(),
+        Err(error) => format!("cannot confirm the data directory is encrypted: {error:#}"),
+    };
+    match plaintext {
+        Plaintext::Refuse => bail!(
+            "{reason}. Mount a LUKS volume at the data directory (see README) or pass --unsafe-allow-unencrypted-volume to accept plaintext secrets"
+        ),
+        Plaintext::Warn => {
+            tracing::warn!(
+                "{reason}; secrets.json is plaintext because --unsafe-allow-unencrypted-volume was passed. Protect the data directory and its backups"
+            );
+            Ok(())
+        }
+    }
 }
 
 fn read_legacy(path: &Path) -> Result<Option<Values>> {
@@ -183,7 +216,7 @@ impl NativeEntries {
         let store = apple_native_keyring_store::keychain::Store::new().map_err(safe_error)?;
         #[cfg(target_os = "linux")]
         let store = zbus_secret_service_keyring_store::Store::new()
-            .map_err(|_| anyhow::anyhow!("Linux Secret Service is unavailable; start and unlock the login keyring. Headless hosts must explicitly select --secret-store=file until a cloud backend is configured"))?;
+            .map_err(|_| anyhow::anyhow!("Linux Secret Service is unavailable; start and unlock the login keyring, or run headless with --secret-store=volume on a LUKS data directory"))?;
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let store: Arc<keyring_core::CredentialStore> =
             { bail!("OS credential storage is unsupported on this platform") };
@@ -243,7 +276,7 @@ fn platform_entries(data_dir: &Path) -> Result<Box<dyn Entries>> {
 }
 
 // Unit tests never connect to the developer's real OS store. Binary integration
-// tests select file mode explicitly; native acceptance tests are opt-in.
+// tests select volume mode explicitly; native acceptance tests are opt-in.
 #[cfg(test)]
 fn platform_entries(data_dir: &Path) -> Result<Box<dyn Entries>> {
     tests::memory_entries(data_dir)
@@ -653,10 +686,33 @@ mod tests {
     }
 
     #[test]
-    fn initialized_profiles_reject_missing_os_store_and_file_mode() {
+    fn volume_mode_refuses_an_unencrypted_directory_unless_plaintext_is_accepted() {
+        // A temporary directory is never a dm-crypt volume (and on non-Linux the
+        // check itself is unsupported); both answers must refuse by default
+        // and leave the directory untouched.
+        let temp = Temp::new();
+        let Err(error) = open(&temp.0, Mode::Volume, Plaintext::Refuse) else {
+            panic!("plaintext directory opened without acceptance");
+        };
+        assert!(
+            error.to_string().contains("--unsafe-allow-unencrypted-volume"),
+            "{error}"
+        );
+        assert!(fs::read_dir(&temp.0).unwrap().next().is_none());
+        let (mut store, initial) = open(&temp.0, Mode::Volume, Plaintext::Warn).unwrap();
+        assert!(initial.is_empty());
+        store.save(&values("plain")).unwrap();
+        assert_eq!(store.load().unwrap(), Some(values("plain")));
+    }
+
+    #[test]
+    fn initialized_profiles_reject_missing_os_store_and_volume_mode() {
         let temp = Temp::new();
         let _settings = crate::settings::Settings::load(&temp.0).unwrap();
-        assert!(crate::settings::Settings::load_with_mode(&temp.0, Mode::File).is_err());
+        assert!(
+            crate::settings::Settings::load_with_mode(&temp.0, Mode::Volume, Plaintext::Warn)
+                .is_err()
+        );
         let memory = memory(&temp.0).unwrap();
         memory.0.lock().unwrap().data.clear();
         assert!(crate::settings::Settings::load(&temp.0).is_err());

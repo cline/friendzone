@@ -108,9 +108,11 @@ ships mechanism; rulesets supply judgment.
   container is harmless.
 - **Secrets rest in the OS secret store.** Rulesets reference secrets by
   name, never value.
-  The broker uses OS storage for API keys and OAuth records by default;
-  headless plaintext mode remains explicit. The CA private key remains a
-  filesystem secret until a separate key-storage change.
+  The broker uses OS storage for API keys and OAuth records by default.
+  Headless hosts keep the whole data directory, CA private key included,
+  on a LUKS volume sealed to the machine's TPM; the broker refuses to
+  start in that mode on an unencrypted directory unless the operator
+  explicitly accepts plaintext.
 
 ## 3. Visibility and attention
 

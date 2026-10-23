@@ -51,24 +51,68 @@ the same profile. Secret payloads are chunked to fit Windows' per-entry limit;
 one manifest selects the complete snapshot. If obsolete-record cleanup fails
 after a successful save, it warns and retries at the next save or startup.
 
-**Headless hosts, including a GCE VM without a login keyring, must explicitly
-select the existing plaintext backend until cloud storage is configured:**
+### Headless hosts: an encrypted data volume
+
+Headless hosts, including GCE VMs, have no login keyring. There, keep the
+whole data directory on a LUKS volume unlocked by the machine's TPM and run
+the broker in volume mode:
 
 ```sh
-fz broker --secret-store=file --data-dir /var/lib/friendzone
+fz broker --secret-store=volume --data-dir /var/lib/friendzone
 ```
 
-This mode warns at startup and retains `secrets.json`. It cannot reopen a data
-directory already initialized for OS storage; use a separate profile. Protect
-the filesystem and backups as before. The backend changes only on restart;
-there is no cloud-provider auto-detection.
+Volume mode stores `secrets.json` in the data directory and refuses to start
+unless that directory rests on a dm-crypt device (LUKS directly, LUKS inside a
+loop file, or LVM on LUKS). A plain filesystem, a non-Linux host, or a data
+directory the broker cannot classify all stop startup. Pass
+`--unsafe-allow-unencrypted-volume` to start anyway with a warning; secrets are
+then plaintext on disk and in every snapshot or backup of it. Volume mode
+cannot reopen a data directory initialized for OS storage; use a separate
+profile. Both the mode and the override change only on restart.
 
-This storage change does **not** move `friendzone-ca-key.pem`, encrypt process
-memory, or change environment-variable/Cline-linked credential sources. The CA key
-still needs private filesystem permissions. An OS store does not protect
-against a compromised broker, administrator, or other applications authorized
-to access the current account's credentials. Management remains loopback-only
-and unauthenticated, so local shell access is still trusted-operator access.
+Encrypting the data directory covers everything in it: secrets, the CA private
+key, escrow and policy metadata, the review queue, and uploads. The key is
+sealed to this machine's TPM, so a copy of the disk is ciphertext anywhere
+else; a GCE instance's vTPM is not part of its disk images or snapshots. Root
+on the running host can still read everything, as it always could.
+
+Recipe for a Debian 12 or Ubuntu 24.04 host with systemd 250 or newer and a
+TPM (GCE enables a vTPM by default on Shielded VM images). A loop file on the
+boot disk keeps this to one disk; a dedicated persistent disk works the same
+way with its device path in place of the file.
+
+```sh
+sudo install -m 0600 /dev/null /var/lib/friendzone.luks
+sudo fallocate -l 4G /var/lib/friendzone.luks
+sudo cryptsetup luksFormat --type luks2 /var/lib/friendzone.luks
+# Seal to the TPM alone. The explicit empty --tpm2-pcrs= keeps older systemd
+# releases from binding PCR 7, where a firmware or Secure Boot change would
+# lock the volume for good. Save the printed recovery key offline, then the
+# luksFormat passphrase is no longer needed.
+sudo systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs= --recovery-key \
+  --wipe-slot=password /var/lib/friendzone.luks
+echo 'friendzone-data /var/lib/friendzone.luks none tpm2-device=auto' | sudo tee -a /etc/crypttab
+sudo systemctl daemon-reload
+sudo systemctl start systemd-cryptsetup@friendzone\x2ddata.service
+sudo mkfs.ext4 /dev/mapper/friendzone-data
+echo '/dev/mapper/friendzone-data /var/lib/friendzone ext4 defaults 0 2' | sudo tee -a /etc/fstab
+sudo systemctl daemon-reload
+sudo mount /var/lib/friendzone
+```
+
+Give the broker's systemd unit `RequiresMountsFor=/var/lib/friendzone` so a
+failed unlock stops the service instead of creating a fresh data directory on
+the root disk. Check the result once: `fz broker --secret-store=volume` starts
+without the override, and a VM created from a snapshot of the disk cannot
+open the volume without the recovery key.
+
+Neither storage mode encrypts process memory or changes
+environment-variable/Cline-linked credential sources. An OS store does not
+protect against a compromised broker, administrator, or other applications
+authorized to access the current account's credentials; on an OS-store host
+the CA key stays a plain file with private permissions. Management remains
+loopback-only and unauthenticated, so local shell access is still
+trusted-operator access.
 
 To test credential storage, run `cargo test --all-targets`. That uses isolated
 test stores, never your saved OS credentials. In a disposable OS account, run
@@ -324,8 +368,8 @@ GitHub still enforces the credential's scopes and repository permissions.
 
 The mode is off by default, is not saved in the data directory, and changes only
 on broker restart. It grants approved guests the host credential's GitHub power;
-do not use it for untrusted agents. On headless hosts without a keyring, explicitly
-add `--secret-store=file` as described above.
+do not use it for untrusted agents. On headless hosts without a keyring, add
+`--secret-store=volume` as described above.
 
 ## GitHub policy
 
