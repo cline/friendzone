@@ -139,7 +139,7 @@ This is separate from the **unchanged 64 KiB, 120-second proxy review**:
 | Input | 10 MiB JSON | 32 MiB Git bundle v2 |
 | Review lifetime | 24 hours | 24 hours |
 | Upload deadline | 15 seconds | 60 seconds; 4 concurrent uploads |
-| Execution | 90 seconds, serial worker | serial validation/publication worker; 120-second push |
+| Execution | 90 seconds, serial worker | serial validation/publication worker; 300-second prerequisite fetch, 120-second push |
 | Retained history | Up to 100 | Up to 32 |
 | Active jobs | 32 globally / 8 per guest | 8 globally / 4 per guest |
 | Durable storage | 256 MiB including reserved response space | 256 MiB of retained bundles |
@@ -250,7 +250,9 @@ requires the reviewed head. No token, arbitrary endpoint, refspec, or Git option
 comes from the guest.
 
 `git-push-jobs.json` and `git-push-jobs/<id>/` retain metadata and the exact bundle
-in the host data directory. Restart cancels preparing/pending/approved jobs;
+in the host data directory; `git-push-jobs/cache/` caches verified upstream
+prerequisite commits per repository so subsequent checks fetch only incremental
+deltas. Restart cancels preparing/pending/approved jobs;
 `Sending` becomes `Unknown` and is never replayed; completed outcomes remain
 retrievable until explicit removal or automatic acknowledged-history rotation.
 If upload/result delivery is uncertain, list/get existing jobs and

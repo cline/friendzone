@@ -38,6 +38,8 @@ const MAX_OBJECT_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_COMMITS: usize = 100;
 const MAX_FILES: usize = 1_000;
 const MAX_JOBS: usize = 32;
+const MAX_CACHED_PREREQUISITES: usize = 8;
+const PREREQUISITE_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 const REVIEW_HOURS: i64 = 24;
 const UNACKNOWLEDGED_RETENTION_HOURS: i64 = 1;
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -464,7 +466,8 @@ impl Pushes {
             .collect();
         if let Ok(entries) = std::fs::read_dir(root) {
             for entry in entries.flatten() {
-                if !ids.contains(&entry.file_name().to_string_lossy().into_owned()) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name != "cache" && !ids.contains(&name) {
                     let _ = std::fs::remove_dir_all(entry.path());
                 }
             }
@@ -1187,24 +1190,16 @@ async fn prepare_remote(
         bail!("target branch does not match expected_oid; refresh before submitting");
     }
     let base_destination = "refs/friendzone/base";
-    git(
+    fetch_prerequisite(
+        root,
         &repo,
-        &[
-            "-c",
-            "transfer.fsckObjects=true",
-            "fetch",
-            "--depth=1",
-            "--no-tags",
-            remote,
-            &format!("{}:{base_destination}", header.base_oid),
-        ],
-        Some(token),
-        None,
-        Duration::from_secs(90),
-        MAX_GIT_OUTPUT,
+        &input.repository,
+        remote,
+        &header.base_oid,
+        base_destination,
+        token,
     )
-    .await?
-    .success("fetch exact bundle prerequisite from repository")?;
+    .await?;
     if rev_parse(&repo, base_destination).await? != header.base_oid
         || rev_type(&repo, base_destination).await? != "commit"
     {
@@ -1271,6 +1266,231 @@ async fn prepare_remote(
         files,
         patch,
     })
+}
+
+fn cache_repo_path(root: &Path, repository: &str, remote: &str) -> Result<PathBuf> {
+    let parent = root
+        .parent()
+        .context("Git push job directory has no parent")?;
+    let cache_root = parent.join("cache");
+    if let Ok(metadata) = std::fs::symlink_metadata(&cache_root)
+        && (!metadata.file_type().is_dir() || metadata.file_type().is_symlink())
+    {
+        let _ = std::fs::remove_file(&cache_root);
+    }
+    private_dir(&cache_root)?;
+    let mut hash = Sha256::new();
+    for value in [repository.as_bytes(), remote.as_bytes()] {
+        hash.update((value.len() as u64).to_be_bytes());
+        hash.update(value);
+    }
+    Ok(cache_root.join(format!("{:x}.git", hash.finalize())))
+}
+
+/// Fetches the verified prerequisite commit into an upstream-only bare cache
+/// repository, then copies only its `--depth=1` tree into the job's isolated
+/// repository. Guest bundles are never imported into the cache repository.
+async fn fetch_prerequisite(
+    root: &Path,
+    repo: &Path,
+    repository: &str,
+    remote: &str,
+    base_oid: &str,
+    base_destination: &str,
+    token: &str,
+) -> Result<()> {
+    let cache_repo = cache_repo_path(root, repository, remote)?;
+    let cached_ref = format!("refs/friendzone/prerequisites/{base_oid}");
+    ensure_cache_repo(&cache_repo).await?;
+    let cached_hit = rev_parse(&cache_repo, &cached_ref).await.ok().as_deref() == Some(base_oid)
+        && rev_type(&cache_repo, base_oid).await.ok().as_deref() == Some("commit");
+    if cached_hit {
+        if fetch_from_cache(&cache_repo, repo, base_oid, base_destination)
+            .await
+            .is_ok()
+        {
+            touch_cached_prerequisite(&cache_repo, base_oid);
+            return Ok(());
+        }
+        reset_cache_repo(&cache_repo).await?;
+    }
+    fetch_into_cache(&cache_repo, remote, base_oid, &cached_ref, token).await?;
+    prune_cached_prerequisites(&cache_repo, base_oid);
+    if fetch_from_cache(&cache_repo, repo, base_oid, base_destination)
+        .await
+        .is_err()
+    {
+        reset_cache_repo(&cache_repo).await?;
+        fetch_into_cache(&cache_repo, remote, base_oid, &cached_ref, token).await?;
+        fetch_from_cache(&cache_repo, repo, base_oid, base_destination).await?;
+    }
+    Ok(())
+}
+
+async fn ensure_cache_repo(cache_repo: &Path) -> Result<()> {
+    let valid_dir = std::fs::symlink_metadata(cache_repo)
+        .map(|metadata| metadata.file_type().is_dir() && !metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    if !valid_dir || !cache_repo.join("HEAD").is_file() || !cache_repo.join("objects").is_dir() {
+        return reset_cache_repo(cache_repo).await;
+    }
+    clear_stale_cache_locks(cache_repo);
+    let healthy = git(
+        cache_repo,
+        &["rev-parse", "--all"],
+        None,
+        None,
+        Duration::from_secs(10),
+        64 * 1024,
+    )
+    .await
+    .map(|output| output.status.success())
+    .unwrap_or(false);
+    if !healthy {
+        reset_cache_repo(cache_repo).await
+    } else {
+        Ok(())
+    }
+}
+
+async fn reset_cache_repo(cache_repo: &Path) -> Result<()> {
+    if let Ok(metadata) = std::fs::symlink_metadata(cache_repo) {
+        if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
+            let _ = std::fs::remove_dir_all(cache_repo);
+        } else {
+            let _ = std::fs::remove_file(cache_repo);
+        }
+    }
+    private_dir(cache_repo)?;
+    private_dir(&cache_repo.join("empty-hooks"))?;
+    git(
+        cache_repo,
+        &["init", "--bare", "--template=", "--object-format=sha1", "."],
+        None,
+        None,
+        Duration::from_secs(15),
+        128 * 1024,
+    )
+    .await?
+    .success("initialize Git prerequisite cache")?;
+    Ok(())
+}
+
+fn clear_stale_cache_locks(cache_repo: &Path) {
+    for lock in [
+        "HEAD.lock",
+        "config.lock",
+        "packed-refs.lock",
+        "shallow.lock",
+    ] {
+        let _ = std::fs::remove_file(cache_repo.join(lock));
+    }
+    if let Ok(entries) = std::fs::read_dir(cache_repo.join("refs/friendzone/prerequisites")) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().ends_with(".lock") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(cache_repo.join("objects/pack")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("tmp_pack_") || name.starts_with("tmp_idx_") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn touch_cached_prerequisite(cache_repo: &Path, base_oid: &str) {
+    let dir = cache_repo.join("refs/friendzone/prerequisites");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join(base_oid), format!("{base_oid}\n"));
+    }
+}
+
+fn prune_cached_prerequisites(cache_repo: &Path, current_oid: &str) {
+    let dir = cache_repo.join("refs/friendzone/prerequisites");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut refs: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if validate_oid(&name, false).is_err() {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((name == current_oid, modified, name, entry.path()))
+        })
+        .collect();
+    if refs.len() <= MAX_CACHED_PREREQUISITES {
+        return;
+    }
+    refs.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+    for (_, _, _, path) in refs.into_iter().skip(MAX_CACHED_PREREQUISITES) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+async fn fetch_into_cache(
+    cache_repo: &Path,
+    remote: &str,
+    base_oid: &str,
+    cached_ref: &str,
+    token: &str,
+) -> Result<()> {
+    git(
+        cache_repo,
+        &[
+            "-c",
+            "transfer.fsckObjects=true",
+            "fetch",
+            "--depth=1",
+            "--no-tags",
+            remote,
+            &format!("+{base_oid}:{cached_ref}"),
+        ],
+        Some(token),
+        None,
+        PREREQUISITE_FETCH_TIMEOUT,
+        MAX_GIT_OUTPUT,
+    )
+    .await?
+    .success("fetch exact bundle prerequisite from repository")?;
+    Ok(())
+}
+
+async fn fetch_from_cache(
+    cache_repo: &Path,
+    repo: &Path,
+    base_oid: &str,
+    base_destination: &str,
+) -> Result<()> {
+    let cache_text = cache_repo.to_string_lossy().into_owned();
+    git(
+        repo,
+        &[
+            "-c",
+            "transfer.fsckObjects=true",
+            "fetch",
+            "--depth=1",
+            "--no-tags",
+            &cache_text,
+            &format!("{base_oid}:{base_destination}"),
+        ],
+        None,
+        None,
+        Duration::from_secs(60),
+        MAX_GIT_OUTPUT,
+    )
+    .await?
+    .success("copy cached bundle prerequisite into isolated repository")?;
+    Ok(())
 }
 
 async fn execute_remote(root: &Path, job: &Job, token: &str, remote: &str) -> Result<String> {
@@ -1895,6 +2115,10 @@ async fn git(
             "credential.helper=",
             "-c",
             "core.hooksPath=empty-hooks",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
             "-c",
             "protocol.allow=never",
             "-c",
@@ -3097,5 +3321,210 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[tokio::test]
+    async fn prerequisite_cache_reuses_base_blobs_and_isolates_bundle_objects() {
+        let temp = TestDir::new();
+        let remote = temp.0.join("remote.git");
+        let work = temp.0.join("work");
+        let artifacts = temp.0.join("git-push-jobs");
+        std::fs::create_dir(&remote).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        private_dir(&artifacts).unwrap();
+        fixture_git(&remote, &["init", "--bare", "--initial-branch=master"]);
+        fixture_git(&work, &["init", "--initial-branch=master"]);
+        fixture_git(&work, &["config", "user.name", "Cache Author"]);
+        fixture_git(&work, &["config", "user.email", "cache@example.test"]);
+
+        let large_base: String = (0..2_000)
+            .map(|index| format!("base-line-{index}\n"))
+            .collect();
+        std::fs::write(work.join("big.txt"), &large_base).unwrap();
+        fixture_git(&work, &["add", "big.txt"]);
+        fixture_git(&work, &["commit", "-m", "initial base"]);
+        let c1 = fixture_git(&work, &["rev-parse", "HEAD"]);
+        let big_blob = fixture_git(&work, &["rev-parse", "HEAD:big.txt"]);
+        let remote_text = remote.to_string_lossy().into_owned();
+        fixture_git(&work, &["push", &remote_text, "master"]);
+
+        fixture_git(&work, &["switch", "-c", "feature"]);
+        std::fs::write(work.join("feature1.txt"), "unmerged bundle content\n").unwrap();
+        fixture_git(&work, &["add", "feature1.txt"]);
+        fixture_git(&work, &["commit", "-m", "first feature"]);
+        let unmerged_head = fixture_git(&work, &["rev-parse", "HEAD"]);
+        let bundle1 = temp.0.join("feature1.bundle");
+        fixture_git(
+            &work,
+            &[
+                "bundle",
+                "create",
+                &bundle1.to_string_lossy(),
+                "refs/heads/feature",
+                &format!("^{c1}"),
+            ],
+        );
+        let root1 = artifacts.join(Uuid::new_v4().to_string());
+        private_dir(&root1).unwrap();
+        let review1 = prepare_remote(
+            &root1,
+            &bundle1,
+            &Submission {
+                request_key: "first".into(),
+                session_id: "session".into(),
+                repository: "fixture/repository".into(),
+                branch: "feature".into(),
+                base_oid: c1.clone(),
+                expected_oid: ZERO_OID.into(),
+            },
+            "",
+            std::fs::metadata(&bundle1).unwrap().len(),
+            &remote_text,
+        )
+        .await
+        .unwrap();
+        assert_eq!(review1.head_oid, unmerged_head);
+
+        let cache_repo = cache_repo_path(&root1, "fixture/repository", &remote_text).unwrap();
+        assert!(cache_repo.is_dir());
+        assert!(
+            rev_type(&cache_repo, &unmerged_head).await.is_err(),
+            "guest bundle objects must never enter the upstream prerequisite cache"
+        );
+
+        fixture_git(&work, &["switch", "-c", "poisoned", &unmerged_head]);
+        std::fs::write(work.join("poison.txt"), "poison\n").unwrap();
+        fixture_git(&work, &["add", "poison.txt"]);
+        fixture_git(&work, &["commit", "-m", "poisoned child"]);
+        let poisoned_bundle = temp.0.join("poisoned.bundle");
+        fixture_git(
+            &work,
+            &[
+                "bundle",
+                "create",
+                &poisoned_bundle.to_string_lossy(),
+                "refs/heads/poisoned",
+                &format!("^{unmerged_head}"),
+            ],
+        );
+        let poisoned_root = artifacts.join(Uuid::new_v4().to_string());
+        private_dir(&poisoned_root).unwrap();
+        assert!(
+            prepare_remote(
+                &poisoned_root,
+                &poisoned_bundle,
+                &Submission {
+                    request_key: "poisoned".into(),
+                    session_id: "session".into(),
+                    repository: "fixture/repository".into(),
+                    branch: "poisoned".into(),
+                    base_oid: unmerged_head.clone(),
+                    expected_oid: ZERO_OID.into(),
+                },
+                "",
+                std::fs::metadata(&poisoned_bundle).unwrap().len(),
+                &remote_text,
+            )
+            .await
+            .is_err()
+        );
+
+        fixture_git(&work, &["switch", "master"]);
+        std::fs::write(work.join("middle.txt"), "middle\n").unwrap();
+        fixture_git(&work, &["add", "middle.txt"]);
+        fixture_git(&work, &["commit", "-m", "middle"]);
+        std::fs::write(work.join("latest.txt"), "latest\n").unwrap();
+        fixture_git(&work, &["add", "latest.txt"]);
+        fixture_git(&work, &["commit", "-m", "latest"]);
+        let c2 = fixture_git(&work, &["rev-parse", "HEAD"]);
+        fixture_git(&work, &["push", &remote_text, "master"]);
+
+        fixture_git(&work, &["switch", "-C", "feature", &c2]);
+        std::fs::write(work.join("big.txt"), format!("{large_base}tail-change\n")).unwrap();
+        fixture_git(&work, &["add", "big.txt"]);
+        fixture_git(&work, &["commit", "-m", "modify large file"]);
+        let head2 = fixture_git(&work, &["rev-parse", "HEAD"]);
+        let bundle2 = temp.0.join("feature2.bundle");
+        fixture_git(
+            &work,
+            &[
+                "bundle",
+                "create",
+                &bundle2.to_string_lossy(),
+                "refs/heads/feature",
+                &format!("^{c2}"),
+            ],
+        );
+
+        let existing_packs: HashSet<_> = std::fs::read_dir(cache_repo.join("objects/pack"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("pack"))
+            .collect();
+        std::fs::write(cache_repo.join("shallow.lock"), b"stale").unwrap();
+
+        let root2 = artifacts.join(Uuid::new_v4().to_string());
+        private_dir(&root2).unwrap();
+        let input2 = Submission {
+            request_key: "second".into(),
+            session_id: "session".into(),
+            repository: "fixture/repository".into(),
+            branch: "feature".into(),
+            base_oid: c2.clone(),
+            expected_oid: ZERO_OID.into(),
+        };
+        let review2 = prepare_remote(
+            &root2,
+            &bundle2,
+            &input2,
+            "",
+            std::fs::metadata(&bundle2).unwrap().len(),
+            &remote_text,
+        )
+        .await
+        .unwrap();
+        assert!(!cache_repo.join("shallow.lock").exists());
+        assert_eq!(review2.base_oid, c2);
+        assert_eq!(review2.head_oid, head2);
+        assert!(review2.patch.contains("+tail-change"));
+
+        let new_packs: Vec<_> = std::fs::read_dir(cache_repo.join("objects/pack"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().and_then(|ext| ext.to_str()) == Some("pack")
+                    && !existing_packs.contains(path)
+            })
+            .collect();
+        assert_eq!(new_packs.len(), 1);
+        let pack_listing = fixture_git(
+            &cache_repo,
+            &["verify-pack", "-v", &new_packs[0].to_string_lossy()],
+        );
+        assert!(
+            !pack_listing.contains(&big_blob),
+            "incremental prerequisite fetch must not re-transfer unchanged base blobs:\n{pack_listing}"
+        );
+
+        std::fs::copy(&bundle2, root2.join("submission.bundle")).unwrap();
+        let job2 = sending_job(input2, review2);
+        execute_remote(&root2, &job2, "", &remote_text)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture_git(&remote, &["rev-parse", "refs/heads/feature"]),
+            head2
+        );
+
+        let (changes, _) = tokio::sync::watch::channel(0);
+        let _pushes = Pushes::load(&temp.0, changes).unwrap();
+        assert!(
+            cache_repo.is_dir(),
+            "orphan cleanup on startup must preserve the prerequisite cache"
+        );
+        assert!(!root1.exists());
+        assert!(!root2.exists());
     }
 }
