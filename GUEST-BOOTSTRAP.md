@@ -405,7 +405,7 @@ host-enforced network isolation in [NETWORK-ISOLATION.md](NETWORK-ISOLATION.md).
    expect `module.exports=plugin;`. Substitute `$env:CLINE_DIR` for the `.cline`
    directory if configured. If Node is installed, dynamic import of that absolute
    path via `pathToFileURL` should yield `default.name === 'friendzone'`.
-6. Restart the guest Cline hub/session after activation. Confirm all six
+6. Restart the guest Cline hub/session after activation. Confirm all seven
    `friendzone_*` tools are registered before asking the agent to use them.
    Then run a small inference prompt, followed by a read-only GraphQL query and
    result retrieval. Verify the session receives the completion update.

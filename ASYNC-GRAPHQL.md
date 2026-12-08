@@ -18,6 +18,9 @@ the integration after restarting Cline; it does not cancel submitted jobs.
   repository, target branch, exact prerequisite/base OID and exact expected target OID. It returns a
   durable job in `preparing`; approval is unavailable until the broker has
   validated the bundle and derived the full review described below.
+- `friendzone_upload_file`: uploads an absolute guest `file_path` to `destination`
+  (`"github"` with `repository`, or `"linear"`) and waits for host Inbox approval
+  before returning `url` and `markdown` for use in a separate description or comment.
 - `friendzone_get_request`: status, HTTP status, and the upstream response string.
   It also returns bounded transport diagnostics: admission/header/completion
   timing, connected peer, body completeness, transport error category, and an
@@ -46,7 +49,7 @@ accept an arbitrary endpoint, Authorization header or redirect destination.
 
 ## Session updates
 
-Tool discovery is sessionless: setup registers all six tools without reading
+Tool discovery is sessionless: setup registers all seven tools without reading
 guest configuration, creating timers, contacting the broker or emitting messages.
 Missing or invalid configuration therefore does not hide tools. It is reported
 when a tool actually executes.
